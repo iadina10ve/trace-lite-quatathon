@@ -1,0 +1,179 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="trace-template" content="trace-graph-4">
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:13px/1.4 "Source Sans 3","Source Sans Pro",system-ui,sans-serif;overflow:hidden}
+#app{height:__HEIGHT__px;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--bg);color:var(--text)}
+#bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 12px;border-bottom:1px solid var(--line);background:var(--surface)}
+button,select{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:6px 12px;cursor:pointer;transition:all .2s ease;white-space:nowrap}
+button:hover,select:hover{border-color:var(--link);transform:translateY(-1px);box-shadow:0 6px 16px rgba(0,0,0,.35)}
+button:focus-visible,select:focus-visible{outline:3px solid var(--link);outline-offset:2px}
+button:disabled{opacity:.4;cursor:default;transform:none;box-shadow:none}
+select{max-width:230px}
+.zoom{display:inline-flex;gap:6px}
+#status{flex:1 0 100%;font-weight:700}
+#now{flex:1 1 180px;min-width:0;color:var(--muted)}
+#stage{position:relative;flex:1;min-height:0}
+#net{position:absolute;inset:0;cursor:grab}
+#net:active{cursor:grabbing}
+#legend{position:absolute;left:12px;bottom:10px;display:flex;flex-wrap:wrap;gap:12px;padding:6px 10px;border:1px solid var(--line);border-radius:9px;background:var(--surface);pointer-events:none}
+#legend i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}
+#empty{position:absolute;inset:0;display:none;place-items:center;color:var(--muted)}
+/* !important: библиотека добавляет свои стили подсказки позже наших */
+#net div.vis-tooltip{position:absolute;visibility:hidden;pointer-events:none;z-index:5;width:310px!important;white-space:normal!important;font:13px/1.4 "Source Sans 3","Source Sans Pro",system-ui,sans-serif!important;padding:9px 11px!important;border:1px solid var(--line)!important;border-radius:10px!important;background:var(--surface)!important;color:var(--text)!important;box-shadow:0 10px 30px rgba(0,0,0,.5)!important}
+.tip b{display:block;font-size:14px;margin-bottom:4px}
+.tip div{display:grid;grid-template-columns:70px 1fr;gap:8px}
+.tip span{color:var(--muted)}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body>
+<div id="app">
+ <div id="bar">
+  <button id="prev">← Предыдущее дело</button>
+  <select id="case" aria-label="Дело"></select>
+  <button id="next">Следующее дело →</button>
+  <select id="account" aria-label="Подозрительный счёт"></select>
+  <button id="all">Вся сеть</button>
+  <button id="freeze" aria-pressed="false">Заморозить</button>
+  <span class="zoom"><button id="out" aria-label="Отдалить">−</button><button id="in" aria-label="Приблизить">+</button></span>
+  <div id="status"></div>
+  <div id="now" aria-live="polite"></div>
+ </div>
+ <div id="stage"><div id="net"></div><div id="empty">Для этого выбора связей нет.</div><div id="legend"></div></div>
+</div>
+<script>__VIS__</script>
+<script>
+const D = __DATA__;
+const root = document.documentElement.style;
+for (const [k, v] of Object.entries(D.colors)) root.setProperty('--' + k, v);
+document.body.style.background = D.colors.bg;
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const $ = id => document.getElementById(id);
+const anim = () => calm ? false : {duration: 700, easingFunction: 'easeInOutQuad'};
+
+// Подсказка строится через textContent: данные из CSV не исполняются как HTML.
+function tip(item) {
+  const box = document.createElement('div'); box.className = 'tip';
+  const h = document.createElement('b'); h.textContent = item.title; box.append(h);
+  for (const [k, v] of item.tip) {
+    const row = document.createElement('div'), key = document.createElement('span'), val = document.createElement('div');
+    key.textContent = k; val.style.display = 'block'; val.textContent = v; row.append(key, val); box.append(row);
+  }
+  return box;
+}
+const hot = t => t !== 'low';
+function nodeStyle(n, dim) {
+  const c = D.risk[n.tone], center = n.id === D.center;
+  return {
+    id: n.id, opacity: dim ? .14 : 1,
+    shape: center ? 'diamond' : 'dot',
+    size: (center ? 18 : hot(n.tone) ? 13 : 7) + Math.min(8, n.degree / 3),
+    color: {background: n.fill || c, border: c, highlight: {background: n.fill || c, border: D.colors.text},
+            hover: {background: n.fill || c, border: D.colors.text}},
+    borderWidth: n.fill ? 4 : center ? 3 : 1.5,
+    shadow: {enabled: !dim && hot(n.tone), color: c, size: 26, x: 0, y: 0},
+    font: {color: dim ? 'rgba(0,0,0,0)' : D.colors.text, size: hot(n.tone) || center ? 13 : 11,
+           strokeWidth: dim ? 0 : 3, strokeColor: D.colors.bg}
+  };
+}
+function edgeStyle(e, dim) {
+  const c = D.risk[e.tone];
+  return {
+    id: e.id, width: {high: 3, mid: 2.2, low: .7}[e.tone],
+    color: {color: c, highlight: c, hover: c, inherit: false, opacity: dim ? .06 : hot(e.tone) ? 1 : .38},
+    shadow: {enabled: !dim && hot(e.tone), color: c, size: 14, x: 0, y: 0},
+    arrows: {to: {enabled: true, scaleFactor: hot(e.tone) ? .85 : .45}}
+  };
+}
+const nodes = new vis.DataSet(D.nodes.map(n => ({...nodeStyle(n, false), label: hot(n.tone) || D.nodes.length <= 40 ? n.id : ' ', title: tip(n)})));
+const edges = new vis.DataSet(D.edges.map(e => ({...edgeStyle(e, false), from: e.from, to: e.to, title: tip(e),
+  smooth: e.two_way ? {type: 'curvedCW', roundness: .18} : {type: 'continuous'}})));
+const big = D.nodes.length > 60;
+const network = new vis.Network($('net'), {nodes, edges}, {
+  layout: {randomSeed: 7, improvedLayout: !big},
+  physics: {solver: 'forceAtlas2Based',
+            forceAtlas2Based: {gravitationalConstant: big ? -75 : -90, centralGravity: .012, springLength: big ? 110 : 130, springConstant: .06, damping: .6, avoidOverlap: .4},
+            stabilization: {iterations: calm ? 600 : 220, fit: true}, minVelocity: .6},
+  interaction: {hover: true, dragNodes: true, dragView: true, zoomView: true, tooltipDelay: 80, keyboard: false, hideEdgesOnDrag: false},
+  nodes: {chosen: true}, edges: {selectionWidth: 1.5}
+});
+let frozen = false;
+function freeze(on) {
+  frozen = on; network.setOptions({physics: {enabled: !on}});
+  $('freeze').textContent = on ? 'Оживить' : 'Заморозить'; $('freeze').setAttribute('aria-pressed', on);
+}
+
+let labels = false;
+network.on('zoom', () => {          // подписи обычных счетов появляются при приближении
+  const want = network.getScale() > 1.05;
+  if (want === labels || D.nodes.length <= 40) return;
+  labels = want;
+  nodes.update(D.nodes.filter(n => !hot(n.tone)).map(n => ({id: n.id, label: want ? n.id : ' '})));
+});
+
+function paint(nodeIds, edgeIds) {
+  nodes.update(D.nodes.map(n => nodeStyle(n, nodeIds && !nodeIds.has(n.id))));
+  edges.update(D.edges.map(e => edgeStyle(e, edgeIds && !edgeIds.has(e.id))));
+}
+let current = -1;
+function overview() {
+  current = -1; $('case').value = -1; $('account').value = ''; paint(null, null); network.unselectAll();
+  network.fit({animation: anim()});
+  $('now').textContent = 'Показана вся выборка';
+}
+function showCase(i) {
+  if (!D.cases.length) return;
+  current = (i + D.cases.length) % D.cases.length;
+  const c = D.cases[current];
+  $('case').value = current; $('account').value = '';
+  paint(new Set(c.nodes), new Set(c.edges));
+  network.fit({nodes: c.nodes, maxZoomLevel: 1.5, animation: anim()});
+  $('now').textContent = `${current + 1} из ${D.cases.length}: ${c.title}, счетов ${c.nodes.length}`;
+}
+function showAccount(id) {
+  if (!id) return overview();
+  const near = D.edges.filter(e => e.from === id || e.to === id);
+  const ids = new Set([id, ...near.flatMap(e => [e.from, e.to])]);
+  current = -1; $('case').value = -1; $('account').value = id;
+  paint(ids, new Set(near.map(e => e.id)));
+  network.selectNodes([id], false);
+  network.fit({nodes: [...ids], maxZoomLevel: 1.3, animation: anim()});
+  $('now').textContent = `${id}: прямых связей ${near.length}`;
+}
+
+const opt = (value, text) => new Option(text, value);
+$('case').append(opt(-1, D.cases.length ? 'Выберите дело' : 'Дел на графе нет'),
+  ...D.cases.map((c, i) => opt(i, `${c.id} (${c.score}) ${c.title}`)));
+const suspects = D.nodes.filter(n => hot(n.tone)).sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+$('account').append(opt('', 'Подозрительный счёт'), ...suspects.map(n => opt(n.id, `${n.id} (${n.score})`)));
+for (const id of ['prev', 'next', 'case']) $(id).disabled = !D.cases.length;
+$('prev').onclick = () => showCase(current < 0 ? D.cases.length - 1 : current - 1);
+$('next').onclick = () => showCase(current + 1);
+$('case').onchange = e => +e.target.value < 0 ? overview() : showCase(+e.target.value);
+$('account').onchange = e => showAccount(e.target.value);
+$('all').onclick = overview;
+$('freeze').onclick = () => freeze(!frozen);
+const zoom = k => network.moveTo({scale: network.getScale() * k, animation: calm ? false : {duration: 250}});
+$('in').onclick = () => zoom(1.3);
+$('out').onclick = () => zoom(1 / 1.3);
+network.on('click', p => { if (p.nodes.length) showAccount(p.nodes[0]); });
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'SELECT') return;
+  if (e.key === 'ArrowRight') showCase(current + 1);
+  if (e.key === 'ArrowLeft') showCase(current < 0 ? D.cases.length - 1 : current - 1);
+});
+
+for (const [tone, text] of [['high', '70–100 и цепочки посредников'], ['mid', '40–69'], ['low', '0–39']]) {
+  const s = document.createElement('span'), i = document.createElement('i');
+  i.style.background = D.risk[tone]; s.append(i, text); $('legend').append(s);
+}
+if (!D.nodes.length) $('empty').style.display = 'grid';
+$('status').textContent = `Данные: ${D.status.source}. Узлов: ${D.nodes.length}, рёбер: ${D.edges.length}. `
+  + `Порог очереди: ${D.status.threshold}, дел выше него на графе: ${D.cases.filter(c => c.score >= D.status.threshold).length} из ${D.cases.length}.`;
+
+function start() {
+  const i = D.cases.findIndex(c => c.id === D.focus);
+  if (i >= 0) showCase(i); else overview();
+  if (calm) freeze(true);
+}
+if (D.nodes.length) network.once('stabilizationIterationsDone', () => setTimeout(start, 30)); else overview();
+window.__trace = {network, showCase};   // для автоматической проверки
+</script></body></html>
